@@ -1,0 +1,12 @@
+name: OpenGuidelines
+description: "路线指引"
+main: org.sobadfish.guidelines.OpenGuidelinesMainClass
+version: 1.0.0
+api:
+  - 1.0.11
+  - 3.0.0
+load: POSTWORLD
+permission:
+  guidelines:
+    admin:
+      default: op
