@@ -9,6 +9,10 @@ import cn.nukkit.scheduler.PluginTask;
 import org.sobadfish.guidelines.OpenGuidelinesMainClass;
 import org.sobadfish.guidelines.item.GuideLineNode;
 import org.sobadfish.guidelines.item.NodePoint;
+import org.sobadfish.guidelines.path.ActionType;
+import org.sobadfish.guidelines.path.SearchProfile;
+import org.sobadfish.guidelines.path.SearchPath;
+import org.sobadfish.guidelines.path.TerrainSnapshot;
 import org.sobadfish.guidelines.utils.GenerateParticleUtils;
 
 
@@ -28,6 +32,8 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
     public Level startLevel;
     private final List<GuideLineNode> fullNodeChain; // 完整节点链
     private final String targetName;
+    private final SearchProfile searchProfile;
+    private final String cacheNamespace;
     private final AtomicBoolean isFindingSegment = new AtomicBoolean(false);
     // 缓存：节点→终点的可通行路径距离
     private static final Map<String, Double> NODE_TO_END_PATH_DISTANCE_CACHE = new ConcurrentHashMap<>();
@@ -36,18 +42,27 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
     // 已完成的节点（到达后移除，避免重复指引）
     private final List<GuideLineNode> completedNodes = new ArrayList<>();
 
-    private List<NodePoint> playerToCurrentTargetPath = new ArrayList<>(); // 玩家 -》当前目标节点（可通行路径）
-    private List<NodePoint> currentTargetToEndPath = new ArrayList<>(); // 当前目标节点→终点（可通行路径）
+    private SearchPath playerToCurrentTargetPath = emptySearchPath(); // 玩家 -》当前目标节点（可通行路径）
+    private SearchPath currentTargetToEndPath = emptySearchPath(); // 当前目标节点→终点（可通行路径）
     private final List<NodePoint> totalPath = new ArrayList<>(); // 最终可通行路线
+    private final List<ActionType> totalPathPointActions = new ArrayList<>();
     private final List<NodePoint> particleSpawnPoints = new ArrayList<>(); // 粒子发射点
     private final List<Double> pathSegmentLengths = new ArrayList<>(); // 每段可通行路径的长度（相邻节点间）
+    private final List<ActionType> pathSegmentActionTypes = new ArrayList<>(); // 每段路径的动作类型
     private final double playerToEndPathDistance = 0.0; // 玩家→终点的可通行路径距离
+    private double totalPathLength = 0.0;
+    private double particleFlowOffset = 0.0;
+    private int pathRefreshTicker = 0;
 
     // 配置参数
     private static final double NODE_TRIGGER_DISTANCE = 3; // 到达节点的判定距离
     private static final int PATH_RETRY_COUNT = 3; // 增加重试次数，确保路径加载成功
 
-    private static final double PARTICLE_INTERVAL = 0.5; // 每3格可通行路径显示粒子运动路径
+    private static final double PARTICLE_INTERVAL = 0.8; // 粒子沿路径的间隔
+    private static final double PARTICLE_FLOW_STEP = 0.18; // 每次刷新时粒子沿路径前进的距离
+    private static final double PARTICLE_VERTICAL_OFFSET = 0.25; // 粒子抬高，避免贴地
+    private static final double PATH_REFRESH_DISTANCE = 1.25; // 玩家移动一定距离后刷新前半段路径
+    private static final int PATH_REFRESH_INTERVAL = 5; // 定时兜底刷新，避免路径起点滞后
     private static final double CORNER_MIN_PATH_LENGTH = 0.5; // 拐角前后路径段最小长度
     private static final double CORNER_DEVIATION_THRESHOLD = 0.3; // 拐角偏离阈值
     private GuideLineNode endNode; // 终点节点
@@ -56,11 +71,17 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
     private NodePoint lastPlayerPosition;
     private int pathRetryCount = 0;
 
-    public DisplayMultiSegmentPathTask(OpenGuidelinesMainClass owner, Player player, List<GuideLineNode> fullNodeChain, String targetName) {
+    public DisplayMultiSegmentPathTask(OpenGuidelinesMainClass owner,
+                                       Player player,
+                                       List<GuideLineNode> fullNodeChain,
+                                       String targetName,
+                                       SearchProfile searchProfile) {
         super(owner);
         this.player = player;
         this.fullNodeChain = fullNodeChain;
         this.targetName = targetName;
+        this.searchProfile = searchProfile;
+        this.cacheNamespace = targetName + "-" + searchProfile.name();
         this.lastPlayerPosition = new NodePoint((float) player.getX(), (float) player.getY(), (float) player.getZ());
 
         // 初始化终点节点
@@ -98,6 +119,7 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
             owner.closeByPlayer(player);
             return;
         }
+        refreshRealtimePathIfNeeded();
         // 合并路线→计算路径段长度→生成粒子发射点→显示粒子
         mergePath();
         calculatePathSegmentLengths();
@@ -151,11 +173,11 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
         if (currentTargetNode == null) return;
 
         // 清除“玩家→旧目标节点”的缓存
-        String playerToOldTargetCacheKey = targetName + "-realtime-player-" + player.getUniqueId() + "-" + (completedNodes.isEmpty() ? "" : getNodeCacheKey(completedNodes.get(completedNodes.size() - 1)));
+        String playerToOldTargetCacheKey = cacheNamespace + "-realtime-player-" + player.getUniqueId() + "-" + (completedNodes.isEmpty() ? "" : getNodeCacheKey(completedNodes.get(completedNodes.size() - 1)));
         owner.PATH_CACHE.remove(playerToOldTargetCacheKey);
 
         // 清除“旧目标节点→终点”的缓存
-        StringBuilder oldGlobalCacheKey = new StringBuilder(targetName + "-global-");
+        StringBuilder oldGlobalCacheKey = new StringBuilder(cacheNamespace + "-global-");
         for (int i = validNodeChain.indexOf(currentTargetNode) - 1; i >= 0; i--) {
             oldGlobalCacheKey.append(getNodeCacheKey(validNodeChain.get(i))).append("-");
         }
@@ -163,9 +185,10 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
         owner.PATH_CACHE.remove(oldGlobalCacheKey.toString());
 
         // 清空旧路径列表
-        playerToCurrentTargetPath.clear();
-        currentTargetToEndPath.clear();
+        playerToCurrentTargetPath = emptySearchPath();
+        currentTargetToEndPath = emptySearchPath();
         totalPath.clear();
+        totalPathPointActions.clear();
     }
 
     /**
@@ -178,11 +201,11 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
                 continue;
             }
             // 生成缓存key
-            String cacheKey = targetName + "-node-to-end-" + getNodeCacheKey(node);
+            String cacheKey = cacheNamespace + "-node-to-end-" + getNodeCacheKey(node);
             if (owner.PATH_CACHE.containsKey(cacheKey)) {
                 // 从路径缓存计算距离
-                List<NodePoint> path = owner.PATH_CACHE.get(cacheKey);
-                double distance = calculatePathTotalLength(path);
+                SearchPath path = owner.PATH_CACHE.get(cacheKey);
+                double distance = calculatePathTotalLength(path.getPoints());
                 NODE_TO_END_PATH_DISTANCE_CACHE.put(getNodeCacheKey(node), distance);
             } else {
                 // 异步计算路径并缓存距离
@@ -194,7 +217,7 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
                         true,
                         (path) -> {
                             if (path != null && !path.isEmpty()) {
-                                double distance = calculatePathTotalLength(path);
+                                double distance = calculatePathTotalLength(path.getPoints());
                                 NODE_TO_END_PATH_DISTANCE_CACHE.put(getNodeCacheKey(node), distance);
                             } else {
                                 // 路径计算失败，用直线距离兜底（避免功能失效）
@@ -242,19 +265,30 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      */
     private void mergePath() {
         totalPath.clear();
+        totalPathPointActions.clear();
+        NodePoint currentPlayerPosition = getCurrentPlayerPosition();
+        totalPath.add(currentPlayerPosition);
+        totalPathPointActions.add(ActionType.WALK);
 
         // 1. 添加玩家→当前目标节点的路径（保留更多节点，避免过滤过度）
         if (!playerToCurrentTargetPath.isEmpty()) {
-            for (NodePoint point : playerToCurrentTargetPath) {
-                if (point.distance(lastPlayerPosition) > 0.1) { // 降低过滤阈值，保留更多路径点
+            List<NodePoint> points = playerToCurrentTargetPath.getPoints();
+            List<ActionType> actions = playerToCurrentTargetPath.getPointActions();
+            for (int index = 0; index < points.size(); index++) {
+                NodePoint point = points.get(index);
+                if (point.distanceEuclidean(currentPlayerPosition) > 0.2) {
                     totalPath.add(point);
+                    totalPathPointActions.add(getActionAt(actions, index));
                 }
             }
         }
 
         // 2. 添加当前目标节点→终点的路径（宽松去重，确保后续路线完整）
         if (!currentTargetToEndPath.isEmpty()) {
-            for (NodePoint point : currentTargetToEndPath) {
+            List<NodePoint> points = currentTargetToEndPath.getPoints();
+            List<ActionType> actions = currentTargetToEndPath.getPointActions();
+            for (int index = 0; index < points.size(); index++) {
+                NodePoint point = points.get(index);
                 boolean isDuplicate = false;
                 for (NodePoint existing : totalPath) {
                     if (point.distance(existing) < 1.0) { // 增大去重阈值，避免误判重复
@@ -264,6 +298,7 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
                 }
                 if (!isDuplicate) {
                     totalPath.add(point);
+                    totalPathPointActions.add(getActionAt(actions, index));
                 }
             }
         }
@@ -272,9 +307,11 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
         if (totalPath.size() < 2 && currentTargetNode != null) {
             if (!totalPath.contains(currentTargetNode.position)) {
                 totalPath.add(currentTargetNode.position);
+                totalPathPointActions.add(ActionType.WALK);
             }
             if (!totalPath.contains(endNode.position)) {
                 totalPath.add(endNode.position);
+                totalPathPointActions.add(ActionType.WALK);
             }
         }
     }
@@ -284,52 +321,44 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      */
     private void calculatePathSegmentLengths() {
         pathSegmentLengths.clear();
+        pathSegmentActionTypes.clear();
+        totalPathLength = 0.0;
         if (totalPath.size() < 2) return;
 
         for (int i = 0; i < totalPath.size() - 1; i++) {
             NodePoint prev = totalPath.get(i);
             NodePoint curr = totalPath.get(i + 1);
-            // 寻路算法的相邻节点是可通行的，直线距离=实际路径段长度
-            double segmentLength = prev.distance(curr);
+            double segmentLength = prev.distanceEuclidean(curr);
+            if (segmentLength < 0.001) {
+                continue;
+            }
             pathSegmentLengths.add(segmentLength);
+            pathSegmentActionTypes.add(getSegmentActionType(i));
+            totalPathLength += segmentLength;
         }
     }
 
     /**
-     * 生成粒子发射点（按可通行路径距离，过滤过近拐角）
+     * 生成粒子发射点（按路径偏移采样，制造向前流动的视觉效果）
      */
     private void generateParticleSpawnPoints() {
         particleSpawnPoints.clear();
-        if (totalPath.size() < 2 || pathSegmentLengths.isEmpty()) return;
-
-        double accumulatedPathLength = 0.0;
-        NodePoint previousPoint = totalPath.get(0);
-        particleSpawnPoints.add(previousPoint); // 起点必加
-
-        for (int i = 0; i < pathSegmentLengths.size(); i++) {
-            double segmentLength = pathSegmentLengths.get(i);
-            accumulatedPathLength += segmentLength;
-            NodePoint currentPoint = totalPath.get(i + 1);
-
-            // 每累计3格可通行路径，添加发射点（支持不足3格时也添加，避免断点）
-            if (accumulatedPathLength >= PARTICLE_INTERVAL || i == pathSegmentLengths.size() - 1) {
-                // 检查是否为过近拐角（用路径段长度判断，而非直线距离）
-                if (!isTooCloseCornerByPath(i + 1)) {
-                    particleSpawnPoints.add(currentPoint);
-                }
-                // 不足3格时不重置累计长度，确保后续能继续累加
-                if (accumulatedPathLength >= PARTICLE_INTERVAL) {
-                    accumulatedPathLength = 0.0;
-                }
-            }
-
-            previousPoint = currentPoint;
+        if (totalPath.size() < 2 || pathSegmentLengths.isEmpty() || totalPathLength < 0.001) {
+            return;
         }
 
-        // 终点必加（确保路线收尾）
+        for (double distance = particleFlowOffset; distance <= totalPathLength; distance += PARTICLE_INTERVAL) {
+            particleSpawnPoints.add(samplePointByDistance(distance));
+        }
+
         NodePoint endPoint = totalPath.get(totalPath.size() - 1);
-        if (!particleSpawnPoints.contains(endPoint) && !isTooCloseCornerByPath(totalPath.size() - 1)) {
+        if (particleSpawnPoints.isEmpty() || !particleSpawnPoints.get(particleSpawnPoints.size() - 1).equals(endPoint)) {
             particleSpawnPoints.add(endPoint);
+        }
+
+        particleFlowOffset += PARTICLE_FLOW_STEP;
+        if (particleFlowOffset >= PARTICLE_INTERVAL) {
+            particleFlowOffset -= PARTICLE_INTERVAL;
         }
     }
 
@@ -392,26 +421,21 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      * 移除手动循环，直接计算1组运动向量，让自带的3个粒子均匀覆盖可通行路径
      */
     private void displayPathParticles() {
-        if (particleSpawnPoints.size() < 2) return;
+        if (particleSpawnPoints.isEmpty() || totalPath.size() < 2) return;
 
         Level level = player.getLevel();
-        for (int i = 0; i < particleSpawnPoints.size() - 1; i++) {
-            NodePoint spawnPoint = particleSpawnPoints.get(i);
-            NodePoint nextSpawnPoint = particleSpawnPoints.get(i + 1);
-            // 2. 归一化方向向量
-            double dirX = nextSpawnPoint.x - spawnPoint.x;
-            double dirY = nextSpawnPoint.y - spawnPoint.y;
-            double dirZ = nextSpawnPoint.z - spawnPoint.z;
-            double dirLength = Math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
-            if (dirLength < 0.001) {
-                continue; // 方向无效，跳过
-            }
-
-
+        for (NodePoint spawnPoint : particleSpawnPoints) {
+            double sampledDistance = findNearestDistanceOnPath(spawnPoint);
+            NodePoint direction = sampleDirectionByDistance(sampledDistance);
+            ActionType actionType = sampleActionTypeByDistance(sampledDistance);
             GenerateParticleUtils.addGuidelinesParticle(
                     level,
-                    spawnPoint.asPoint().add(0, 0.15, 0),
-                    player
+                    spawnPoint.asPoint().add(0, PARTICLE_VERTICAL_OFFSET, 0),
+                    player,
+                    actionType,
+                    direction.x,
+                    direction.y,
+                    direction.z
             );
         }
     }
@@ -423,9 +447,149 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
     private double calculatePathTotalLength(List<NodePoint> path) {
         double totalLength = 0.0;
         for (int i = 0; i < path.size() - 1; i++) {
-            totalLength += path.get(i).distance(path.get(i + 1));
+            totalLength += path.get(i).distanceEuclidean(path.get(i + 1));
         }
         return totalLength;
+    }
+
+    private void refreshRealtimePathIfNeeded() {
+        NodePoint currentPlayerPosition = getCurrentPlayerPosition();
+        pathRefreshTicker++;
+        boolean movedEnough = lastPlayerPosition == null
+                || currentPlayerPosition.distanceEuclidean(lastPlayerPosition) >= PATH_REFRESH_DISTANCE;
+        boolean needTimedRefresh = pathRefreshTicker >= PATH_REFRESH_INTERVAL;
+        boolean needBootstrap = playerToCurrentTargetPath.isEmpty();
+
+        if (!needBootstrap && !movedEnough && !needTimedRefresh) {
+            return;
+        }
+
+        lastPlayerPosition = currentPlayerPosition;
+        pathRefreshTicker = 0;
+        loadPlayerToCurrentTargetPath(true);
+        if (currentTargetToEndPath.isEmpty()) {
+            loadCurrentTargetToEndPath(false);
+        }
+    }
+
+    private NodePoint getCurrentPlayerPosition() {
+        return new NodePoint((float) player.getX(), (float) player.getY(), (float) player.getZ());
+    }
+
+    private NodePoint samplePointByDistance(double targetDistance) {
+        if (totalPath.isEmpty()) {
+            return getCurrentPlayerPosition();
+        }
+        if (totalPath.size() == 1 || targetDistance <= 0) {
+            return totalPath.get(0);
+        }
+
+        double traversed = 0.0;
+        int segmentPointer = 0;
+        for (int i = 0; i < totalPath.size() - 1 && segmentPointer < pathSegmentLengths.size(); i++) {
+            NodePoint start = totalPath.get(i);
+            NodePoint end = totalPath.get(i + 1);
+            double segmentLength = pathSegmentLengths.get(segmentPointer++);
+            if (traversed + segmentLength >= targetDistance) {
+                double localDistance = targetDistance - traversed;
+                double ratio = segmentLength <= 0.001 ? 0.0 : localDistance / segmentLength;
+                return interpolate(start, end, ratio);
+            }
+            traversed += segmentLength;
+        }
+        return totalPath.get(totalPath.size() - 1);
+    }
+
+    private NodePoint sampleDirectionByDistance(double targetDistance) {
+        if (totalPath.size() < 2) {
+            return new NodePoint(0, 0, 0);
+        }
+
+        double traversed = 0.0;
+        int segmentPointer = 0;
+        for (int i = 0; i < totalPath.size() - 1 && segmentPointer < pathSegmentLengths.size(); i++) {
+            NodePoint start = totalPath.get(i);
+            NodePoint end = totalPath.get(i + 1);
+            double segmentLength = pathSegmentLengths.get(segmentPointer++);
+            if (traversed + segmentLength >= targetDistance || i == totalPath.size() - 2) {
+                return normalizeDirection(start, end);
+            }
+            traversed += segmentLength;
+        }
+        return normalizeDirection(totalPath.get(totalPath.size() - 2), totalPath.get(totalPath.size() - 1));
+    }
+
+    private double findNearestDistanceOnPath(NodePoint point) {
+        if (totalPath.size() < 2 || pathSegmentLengths.isEmpty()) {
+            return 0.0;
+        }
+
+        double traversed = 0.0;
+        double nearestDistance = 0.0;
+        double nearestDistanceSquared = Double.MAX_VALUE;
+        int segmentPointer = 0;
+
+        for (int i = 0; i < totalPath.size() - 1 && segmentPointer < pathSegmentLengths.size(); i++) {
+            NodePoint start = totalPath.get(i);
+            NodePoint end = totalPath.get(i + 1);
+            double segmentLength = pathSegmentLengths.get(segmentPointer++);
+            if (segmentLength < 0.001) {
+                continue;
+            }
+
+            ProjectionResult projection = projectPointToSegment(point, start, end);
+            if (projection.distanceSquared < nearestDistanceSquared) {
+                nearestDistanceSquared = projection.distanceSquared;
+                nearestDistance = traversed + (segmentLength * projection.t);
+            }
+            traversed += segmentLength;
+        }
+
+        return nearestDistance;
+    }
+
+    private ProjectionResult projectPointToSegment(NodePoint point, NodePoint start, NodePoint end) {
+        double abX = end.x - start.x;
+        double abY = end.y - start.y;
+        double abZ = end.z - start.z;
+        double apX = point.x - start.x;
+        double apY = point.y - start.y;
+        double apZ = point.z - start.z;
+        double abLengthSquared = abX * abX + abY * abY + abZ * abZ;
+        if (abLengthSquared < 0.000001) {
+            return new ProjectionResult(0.0, distanceSquared(point, start));
+        }
+
+        double t = (apX * abX + apY * abY + apZ * abZ) / abLengthSquared;
+        t = Math.max(0.0, Math.min(1.0, t));
+        NodePoint projected = interpolate(start, end, t);
+        return new ProjectionResult(t, distanceSquared(point, projected));
+    }
+
+    private NodePoint interpolate(NodePoint start, NodePoint end, double ratio) {
+        double clampedRatio = Math.max(0.0, Math.min(1.0, ratio));
+        float x = (float) (start.x + (end.x - start.x) * clampedRatio);
+        float y = (float) (start.y + (end.y - start.y) * clampedRatio);
+        float z = (float) (start.z + (end.z - start.z) * clampedRatio);
+        return new NodePoint(x, y, z);
+    }
+
+    private NodePoint normalizeDirection(NodePoint start, NodePoint end) {
+        double dx = end.x - start.x;
+        double dy = end.y - start.y;
+        double dz = end.z - start.z;
+        double length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (length < 0.000001) {
+            return new NodePoint(0, 0, 0);
+        }
+        return new NodePoint((float) (dx / length), (float) (dy / length), (float) (dz / length));
+    }
+
+    private double distanceSquared(NodePoint first, NodePoint second) {
+        double dx = first.x - second.x;
+        double dy = first.y - second.y;
+        double dz = first.z - second.z;
+        return dx * dx + dy * dy + dz * dz;
     }
 
     /**
@@ -446,7 +610,7 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      */
     private void loadPlayerToCurrentTargetPath(boolean forceRefresh) {
         NodePoint playerPos = new NodePoint((float) player.getX(), (float) player.getY(), (float) player.getZ());
-        String cacheKey = targetName + "-realtime-player-" + player.getUniqueId() + "-" + getNodeCacheKey(currentTargetNode);
+        String cacheKey = cacheNamespace + "-realtime-player-" + player.getUniqueId() + "-" + getNodeCacheKey(currentTargetNode);
 
         // 强制刷新时清除旧缓存
         if (forceRefresh) {
@@ -461,12 +625,10 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
                 false,
                 (path) -> {
                     if (path != null && !path.isEmpty()) {
-                        playerToCurrentTargetPath = new ArrayList<>(path);
+                        playerToCurrentTargetPath = path;
                     } else {
                         // 路径失败，用直线节点列表兜底（确保路线不中断）
-                        playerToCurrentTargetPath.clear();
-                        playerToCurrentTargetPath.add(playerPos);
-                        playerToCurrentTargetPath.add(currentTargetNode.position);
+                        playerToCurrentTargetPath = createFallbackPath(playerPos, currentTargetNode.position, ActionType.WALK);
                     }
                 }
         );
@@ -481,48 +643,55 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
 
         List<GuideLineNode> nextNodeChain = validNodeChain.subList(targetIndex, validNodeChain.size());
         if (nextNodeChain.size() <= 1) {
-            currentTargetToEndPath.clear();
+            currentTargetToEndPath = emptySearchPath();
             // 直接添加终点，确保路线完整
-            currentTargetToEndPath.add(endNode.position);
+            currentTargetToEndPath = createFallbackPath(currentTargetNode.position, endNode.position, ActionType.WALK);
+            return;
+        }
+        List<NodePoint> assembledPath = new ArrayList<>();
+        List<ActionType> assembledActions = new ArrayList<>();
+        boolean hasAllSegments = true;
+        boolean hasScheduledMissingSegment = false;
+
+        for (int i = 0; i < nextNodeChain.size() - 1; i++) {
+            GuideLineNode fromNode = nextNodeChain.get(i);
+            GuideLineNode toNode = nextNodeChain.get(i + 1);
+            String segmentCacheKey = buildSegmentCacheKey(fromNode, toNode);
+
+            if (forceRefresh) {
+                owner.PATH_CACHE.remove(segmentCacheKey);
+            }
+
+            SearchPath cachedSegment = owner.PATH_CACHE.get(segmentCacheKey);
+            if (cachedSegment != null && !cachedSegment.isEmpty()) {
+                appendPathSegment(assembledPath, assembledActions, cachedSegment);
+                continue;
+            }
+
+            hasAllSegments = false;
+            if (!hasScheduledMissingSegment) {
+                hasScheduledMissingSegment = true;
+                submitAsyncPathFindTask(
+                        fromNode.position,
+                        toNode.position,
+                        segmentCacheKey,
+                        true,
+                        true,
+                        path -> {
+                        }
+                );
+            }
+        }
+
+        if (hasAllSegments && !assembledPath.isEmpty()) {
+            currentTargetToEndPath = new SearchPath(assembledPath, assembledActions);
             return;
         }
 
-        // 生成缓存key
-        StringBuilder keyBuilder = new StringBuilder(targetName + "-global-");
-        for (int i = 0; i < nextNodeChain.size(); i++) {
-            keyBuilder.append(getNodeCacheKey(nextNodeChain.get(i)));
-            if (i < nextNodeChain.size() - 1) {
-                keyBuilder.append("-");
-            }
+        currentTargetToEndPath = emptySearchPath();
+        for (GuideLineNode node : nextNodeChain) {
+            appendPathPoint(currentTargetToEndPath, node.position, ActionType.WALK);
         }
-        String cacheKey = keyBuilder.toString();
-
-        // 强制刷新时清除旧缓存
-        if (forceRefresh) {
-            owner.PATH_CACHE.remove(cacheKey);
-        }
-
-        NodePoint start = currentTargetNode.position;
-        NodePoint end = endNode.position;
-
-        submitAsyncPathFindTask(
-                start,
-                end,
-                cacheKey,
-                true, // 缓存（节点位置固定）
-                true,
-                (path) -> {
-                    if (path != null && !path.isEmpty()) {
-                        currentTargetToEndPath = new ArrayList<>(path);
-                    } else {
-                        // 路径失败，用节点链直线兜底（确保后续路线可见）
-                        currentTargetToEndPath.clear();
-                        for (GuideLineNode node : nextNodeChain) {
-                            currentTargetToEndPath.add(node.position);
-                        }
-                    }
-                }
-        );
     }
 
     /**
@@ -530,23 +699,25 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      */
     private void submitAsyncPathFindTask(NodePoint start, NodePoint end, String cacheKey, boolean needCache, boolean isGlobalPath, PathCallback callback) {
         if (needCache && owner.PATH_CACHE.containsKey(cacheKey)) {
-            callback.onPathFound(new ArrayList<>(owner.PATH_CACHE.get(cacheKey)));
+            callback.onPathFound(owner.PATH_CACHE.get(cacheKey));
             pathRetryCount = 0;
             return;
         }
 
         if (isFindingSegment.compareAndSet(false, true)) {
+            TerrainSnapshot snapshot = TerrainSnapshot.capture(player.getLevel(), start, end, searchProfile);
             AsyncPathFindTask pathFindTask = new AsyncPathFindTask(
-                    player.getLevel(),
+                    snapshot,
                     start,
                     end,
+                    searchProfile,
                     path -> {
                         try {
                             if (path != null && !path.isEmpty()) {
                                 if (needCache) {
                                     owner.PATH_CACHE.put(cacheKey, path);
                                 }
-                                callback.onPathFound(new ArrayList<>(path));
+                                callback.onPathFound(path);
                                 pathRetryCount = 0;
                             } else {
                                 if (pathRetryCount < PATH_RETRY_COUNT) {
@@ -576,7 +747,17 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      * 路径回调接口
      */
     private interface PathCallback {
-        void onPathFound(List<NodePoint> path);
+        void onPathFound(SearchPath path);
+    }
+
+    private static class ProjectionResult {
+        private final double t;
+        private final double distanceSquared;
+
+        private ProjectionResult(double t, double distanceSquared) {
+            this.t = t;
+            this.distanceSquared = distanceSquared;
+        }
     }
 
     /**
@@ -584,6 +765,85 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
      */
     private String getNodeCacheKey(GuideLineNode node) {
         return node.nodeName + "_" + node.getX() + "_" + node.getY() + "_" + node.getZ();
+    }
+
+    private String buildSegmentCacheKey(GuideLineNode fromNode, GuideLineNode toNode) {
+        return cacheNamespace + "-segment-" + getNodeCacheKey(fromNode) + "-" + getNodeCacheKey(toNode);
+    }
+
+    private void appendPathSegment(List<NodePoint> target, List<ActionType> actions, SearchPath segment) {
+        List<NodePoint> segmentPoints = segment.getPoints();
+        List<ActionType> segmentActions = segment.getPointActions();
+        for (int i = 0; i < segmentPoints.size(); i++) {
+            NodePoint point = segmentPoints.get(i);
+            ActionType actionType = getActionAt(segmentActions, i);
+            if (target.isEmpty() || !target.get(target.size() - 1).equals(point)) {
+                target.add(point);
+                actions.add(actionType);
+            }
+        }
+    }
+
+    private SearchPath emptySearchPath() {
+        return new SearchPath(new ArrayList<>(), new ArrayList<>());
+    }
+
+    private SearchPath createFallbackPath(NodePoint start, NodePoint end, ActionType actionType) {
+        List<NodePoint> points = new ArrayList<>();
+        List<ActionType> actions = new ArrayList<>();
+        points.add(start);
+        actions.add(actionType);
+        if (!start.equals(end)) {
+            points.add(end);
+            actions.add(actionType);
+        }
+        return new SearchPath(points, actions);
+    }
+
+    private void appendPathPoint(SearchPath path, NodePoint point, ActionType actionType) {
+        List<NodePoint> points = new ArrayList<>(path.getPoints());
+        List<ActionType> actions = new ArrayList<>(path.getPointActions());
+        if (points.isEmpty() || !points.get(points.size() - 1).equals(point)) {
+            points.add(point);
+            actions.add(actionType);
+        }
+        currentTargetToEndPath = new SearchPath(points, actions);
+    }
+
+    private ActionType getActionAt(List<ActionType> actions, int index) {
+        if (actions == null || actions.isEmpty()) {
+            return ActionType.WALK;
+        }
+        if (index < 0) {
+            return actions.get(0);
+        }
+        if (index >= actions.size()) {
+            return actions.get(actions.size() - 1);
+        }
+        return actions.get(index);
+    }
+
+    private ActionType getSegmentActionType(int segmentIndex) {
+        return getActionAt(totalPathPointActions, segmentIndex + 1);
+    }
+
+    private ActionType sampleActionTypeByDistance(double targetDistance) {
+        if (pathSegmentActionTypes.isEmpty()) {
+            return ActionType.WALK;
+        }
+        if (targetDistance <= 0) {
+            return pathSegmentActionTypes.get(0);
+        }
+
+        double traversed = 0.0;
+        for (int i = 0; i < pathSegmentLengths.size() && i < pathSegmentActionTypes.size(); i++) {
+            double segmentLength = pathSegmentLengths.get(i);
+            if (traversed + segmentLength >= targetDistance || i == pathSegmentActionTypes.size() - 1) {
+                return pathSegmentActionTypes.get(i);
+            }
+            traversed += segmentLength;
+        }
+        return pathSegmentActionTypes.get(pathSegmentActionTypes.size() - 1);
     }
 
     /**
@@ -628,8 +888,8 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
         totalPath.clear();
         particleSpawnPoints.clear();
         pathSegmentLengths.clear();
-        playerToCurrentTargetPath.clear();
-        currentTargetToEndPath.clear();
+        playerToCurrentTargetPath = emptySearchPath();
+        currentTargetToEndPath = emptySearchPath();
         completedNodes.clear();
         playerToNodePathDistanceCache.clear();
         isFindingSegment.set(false);
@@ -638,6 +898,9 @@ public class DisplayMultiSegmentPathTask extends PluginTask<OpenGuidelinesMainCl
         endNode = null;
         lastPlayerPosition = null;
         pathRetryCount = 0;
+        totalPathLength = 0.0;
+        particleFlowOffset = 0.0;
+        pathRefreshTicker = 0;
     }
 
 

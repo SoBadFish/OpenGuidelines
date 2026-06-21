@@ -7,6 +7,7 @@ import cn.nukkit.level.Level;
 import org.sobadfish.guidelines.OpenGuidelinesMainClass;
 import org.sobadfish.guidelines.item.EndPoint;
 import org.sobadfish.guidelines.item.GuideLineNode;
+import org.sobadfish.guidelines.path.SearchProfile;
 
 
 public class GuideLinesCommand extends Command {
@@ -51,6 +52,9 @@ public class GuideLinesCommand extends Command {
             case "removenode":
                 handleRemoveNodeOrEndPoint(sender, args); // 删除节点或终点（OP）
                 break;
+            case "setprofile":
+                handleSetProfile(sender, args);
+                break;
             case "list":
                 handleListEndPoints(sender); // 查看所有终点和节点链
                 break;
@@ -77,6 +81,7 @@ public class GuideLinesCommand extends Command {
             OpenGuidelinesMainClass.sendMessageToObject("&7/" + getName() + " &esetnode [终点名称] [节点索引] [新节点名称] &a- 修改终点下的节点（脚下位置）", sender);
             OpenGuidelinesMainClass.sendMessageToObject("&7/" + getName() + " &eremovenode [终点名称] [节点索引] &a- 删除终点下的指定节点", sender);
             OpenGuidelinesMainClass.sendMessageToObject("&7/" + getName() + " &eremovenode [终点名称] &a- 直接删除整个终点", sender);
+            OpenGuidelinesMainClass.sendMessageToObject("&7/" + getName() + " &esetprofile [终点名称] [NORMAL|PARKOUR_LIGHT|PARKOUR_FULL] &a- 设置终点寻路档位", sender);
         }
     }
 
@@ -220,6 +225,26 @@ public class GuideLinesCommand extends Command {
         }
     }
 
+    private void handleSetProfile(CommandSender sender, String[] args) {
+        if (!sender.isOp() && !sender.hasPermission("guidelines.admin")) {
+            OpenGuidelinesMainClass.sendMessageToObject("&c你没有管理权限！", sender);
+            return;
+        }
+
+        if (args.length != 3) {
+            OpenGuidelinesMainClass.sendMessageToObject("&c参数错误！正确用法：/gl setprofile [终点名称] [NORMAL|PARKOUR_LIGHT|PARKOUR_FULL]", sender);
+            return;
+        }
+
+        SearchProfile searchProfile = SearchProfile.fromName(args[2]);
+        boolean success = plugin.setEndPointSearchProfile(args[1], searchProfile);
+        if (success) {
+            OpenGuidelinesMainClass.sendMessageToObject("&a已将终点「" + args[1] + "」的寻路档位设置为：" + searchProfile.name(), sender);
+        } else {
+            OpenGuidelinesMainClass.sendMessageToObject("&c终点「" + args[1] + "」不存在！", sender);
+        }
+    }
+
     /**
      * 删除节点或终点
      */
@@ -271,7 +296,7 @@ public class GuideLinesCommand extends Command {
 
         OpenGuidelinesMainClass.sendMessageToObject("&a===== 所有终点（共 " + plugin.END_POINT_MAP.size() + " 个）=====", sender);
         for (EndPoint endPoint : plugin.END_POINT_MAP.values()) {
-            OpenGuidelinesMainClass.sendMessageToObject("&7终点名称：" + endPoint.name + " | 世界：" + endPoint.world.getFolderName() + " | 节点数：" + endPoint.nodeChain.size(), sender);
+            OpenGuidelinesMainClass.sendMessageToObject("&7终点名称：" + endPoint.name + " | 世界：" + endPoint.world.getFolderName() + " | 档位：" + endPoint.searchProfile.name() + " | 节点数：" + endPoint.nodeChain.size(), sender);
             // 显示节点链
             for (int i = 0; i < endPoint.nodeChain.size(); i++) {
                 GuideLineNode node = endPoint.nodeChain.get(i);

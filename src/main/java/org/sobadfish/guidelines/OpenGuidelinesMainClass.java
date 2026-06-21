@@ -11,6 +11,8 @@ import org.sobadfish.guidelines.commands.GuideLinesCommand;
 import org.sobadfish.guidelines.item.EndPoint;
 import org.sobadfish.guidelines.item.GuideLineNode;
 import org.sobadfish.guidelines.item.NodePoint;
+import org.sobadfish.guidelines.path.SearchProfile;
+import org.sobadfish.guidelines.path.SearchPath;
 import org.sobadfish.guidelines.task.DisplayMultiSegmentPathTask;
 
 import java.util.*;
@@ -27,7 +29,7 @@ public class OpenGuidelinesMainClass extends PluginBase {
     public LinkedHashMap<String, TaskHandler> PLAYER_GUIDELINES_TASK = new LinkedHashMap<>();
 
     // 路径缓存：key=终点名-节点1-节点2，value=缓存路径（复用分段路径）
-    public Map<String, List<NodePoint>> PATH_CACHE = new ConcurrentHashMap<>();
+    public Map<String, SearchPath> PATH_CACHE = new ConcurrentHashMap<>();
 
     @Override
     public void onEnable() {
@@ -53,6 +55,7 @@ public class OpenGuidelinesMainClass extends PluginBase {
             if (value instanceof Map) {
                 Map<String, Object> endPointConfig = (Map<String, Object>) value;
                 String worldName = (String) endPointConfig.getOrDefault("world", "world");
+                String profileName = (String) endPointConfig.getOrDefault("searchProfile", SearchProfile.PARKOUR_LIGHT.name());
                 List<Map<String, Object>> nodesConfig = (List<Map<String, Object>>) endPointConfig.getOrDefault("nodes", new ArrayList<>());
 
                 // 获取世界
@@ -64,6 +67,7 @@ public class OpenGuidelinesMainClass extends PluginBase {
 
                 // 创建终点对象
                 EndPoint endPoint = new EndPoint(endPointName, world);
+                endPoint.searchProfile = SearchProfile.fromName(profileName);
 
                 // 加载节点链
                 for (int i = 0; i < nodesConfig.size(); i++) {
@@ -145,6 +149,18 @@ public class OpenGuidelinesMainClass extends PluginBase {
         return success;
     }
 
+    public boolean setEndPointSearchProfile(String endPointName, SearchProfile searchProfile) {
+        EndPoint endPoint = END_POINT_MAP.get(endPointName);
+        if (endPoint == null) {
+            return false;
+        }
+        endPoint.searchProfile = searchProfile;
+        saveEndPointToConfig(endPoint);
+        clearEndPointCache(endPointName);
+        sendMessageToConsole("&a设置终点「" + endPointName + "」的寻路档位为：" + searchProfile.name());
+        return true;
+    }
+
     /**
      * 删除指定终点或终点下的节点
      */
@@ -182,6 +198,7 @@ public class OpenGuidelinesMainClass extends PluginBase {
     private void saveEndPointToConfig(EndPoint endPoint) {
         Map<String, Object> endPointConfig = new HashMap<>();
         endPointConfig.put("world", endPoint.world.getFolderName());
+        endPointConfig.put("searchProfile", endPoint.searchProfile.name());
 
         // 保存节点链
         List<Map<String, Object>> nodesConfig = new ArrayList<>();
@@ -250,9 +267,10 @@ public class OpenGuidelinesMainClass extends PluginBase {
                 this,
                 player,
                 nodeChain,
-                endPoint.name
+                endPoint.name,
+                endPoint.searchProfile
         );
-        TaskHandler taskHandler = getServer().getScheduler().scheduleRepeatingTask(this, task, 30);
+        TaskHandler taskHandler = getServer().getScheduler().scheduleRepeatingTask(this, task, 4);
         PLAYER_GUIDELINES_TASK.put(player.getName(), taskHandler);
 
         sendMessageToObject("&a已启动寻路：「" + endPoint.name + "」，" , player);

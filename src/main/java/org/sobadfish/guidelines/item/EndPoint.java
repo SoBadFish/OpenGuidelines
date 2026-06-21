@@ -1,6 +1,7 @@
 package org.sobadfish.guidelines.item;
 
 import cn.nukkit.level.Level;
+import org.sobadfish.guidelines.path.SearchProfile;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -13,11 +14,13 @@ public class EndPoint {
     public String name; // 终点名称
     public Level world; // 终点所属世界（
     public List<GuideLineNode> nodeChain; // 节点链
+    public SearchProfile searchProfile;
 
     public EndPoint(String name, Level world) {
         this.name = name;
         this.world = world;
         this.nodeChain = new ArrayList<>(); // 初始化空节点链
+        this.searchProfile = SearchProfile.PARKOUR_LIGHT;
     }
 
     /**

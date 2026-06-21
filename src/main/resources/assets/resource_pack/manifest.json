@@ -4,14 +4,14 @@
       "description" : "§l§2OpenGuidelines专属材质包！",
       "name" : "§l§6OpenGuidelines §7材质包",
       "uuid" : "ded65d78-dddd-4f6f-b33d-b03668bb97a4",
-      "version" : [ 0, 1,5]
+      "version" : [ 0, 1,6]
    },
    "modules" : [
       {
          "description" : "§l§2OpenGuidelines专属材质包",
          "type" : "resources",
          "uuid" : "5e1b52b6-b32c-40f4-b345-9233b324daaa",
-         "version" : [ 0, 1,5 ]
+         "version" : [ 0, 1, 6]
       }
    ]
 }

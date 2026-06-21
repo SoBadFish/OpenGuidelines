@@ -1,12 +1,13 @@
 package org.sobadfish.guidelines.task;
 
 import cn.nukkit.Server;
-import cn.nukkit.level.Level;
 import cn.nukkit.scheduler.AsyncTask;
 import org.sobadfish.guidelines.item.NodePoint;
-import org.sobadfish.guidelines.utils.JpsPathFinder;
+import org.sobadfish.guidelines.path.ActionAStarPathFinder;
+import org.sobadfish.guidelines.path.SearchProfile;
+import org.sobadfish.guidelines.path.SearchPath;
+import org.sobadfish.guidelines.path.TerrainSnapshot;
 
-import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -15,25 +16,32 @@ import java.util.concurrent.atomic.AtomicReference;
 public class AsyncPathFindTask extends AsyncTask {
 
 
-    private final AtomicReference<List<NodePoint>> pathResult = new AtomicReference<>(null);
+    private final AtomicReference<SearchPath> pathResult = new AtomicReference<>(null);
 
-    private final Level world;
+    private final TerrainSnapshot snapshot;
     private final NodePoint startPoint;
     private final NodePoint endPoint;
+    private final SearchProfile searchProfile;
     // 回调接口
     private final PathFindCallback callback;
 
     /**
      * 构造异步寻路任务
-     * @param world 世界
+     * @param snapshot 地形快照
      * @param startPoint 起点
      * @param endPoint 终点
+     * @param searchProfile 寻路档位
      * @param callback 结果回调（主线程执行）
      */
-    public AsyncPathFindTask(Level world, NodePoint startPoint, NodePoint endPoint, PathFindCallback callback) {
-        this.world = world;
+    public AsyncPathFindTask(TerrainSnapshot snapshot,
+                             NodePoint startPoint,
+                             NodePoint endPoint,
+                             SearchProfile searchProfile,
+                             PathFindCallback callback) {
+        this.snapshot = snapshot;
         this.startPoint = startPoint;
         this.endPoint = endPoint;
+        this.searchProfile = searchProfile;
         this.callback = callback;
     }
 
@@ -43,12 +51,9 @@ public class AsyncPathFindTask extends AsyncTask {
     @Override
     public void onRun() {
         try {
-            // 执行JPS寻路
-            JpsPathFinder pathFinder = new JpsPathFinder(world, startPoint, endPoint);
-            List<NodePoint> path = pathFinder.findPath();
+            ActionAStarPathFinder pathFinder = new ActionAStarPathFinder(snapshot, startPoint, endPoint, searchProfile);
+            SearchPath path = pathFinder.findPath();
             pathResult.set(path);
-            // 清理寻路器缓存，释放资源
-            pathFinder.clearCache();
         } catch (Exception e) {
             // 异常捕获，避免线程崩溃
             e.printStackTrace();
@@ -71,6 +76,6 @@ public class AsyncPathFindTask extends AsyncTask {
      * 寻路结果回调接口（主线程实现）
      */
     public interface PathFindCallback {
-        void onPathFound(List<NodePoint> path);
+        void onPathFound(SearchPath path);
     }
 }
